@@ -1,340 +1,206 @@
-# -*- coding: utf-8 -*-
-"""
-@Time:Created on 2020/7/05
-@author: Qichang Zhao
-"""
+"""HyperAttentionDTI: validation-selected evaluation on the original row-wise folds."""
+import argparse
+import csv
+import json
 import random
-import os
-from model import AttentionDTI
-from dataset import CustomDataSet, collate_fn
-from torch.utils.data import DataLoader
-from prefetch_generator import BackgroundGenerator
-from tqdm import tqdm
-from hyperparameter import hyperparameter
-from pytorchtools import EarlyStopping  
-import timeit
-from tensorboardX import SummaryWriter
+from pathlib import Path
+
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.optim as optim
-import torch.nn.functional as F
-from sklearn.metrics import accuracy_score, roc_auc_score, precision_score, recall_score,precision_recall_curve, auc
+from torch import nn
+from torch.utils.data import DataLoader, Subset
+from sklearn.metrics import (accuracy_score, auc, precision_recall_curve,
+                             precision_score, recall_score, roc_auc_score)
 
-def show_result(DATASET,lable,Accuracy_List,Precision_List,Recall_List,AUC_List,AUPR_List):
-    Accuracy_mean, Accuracy_var = np.mean(Accuracy_List), np.var(Accuracy_List)
-    Precision_mean, Precision_var = np.mean(Precision_List), np.var(Precision_List)
-    Recall_mean, Recall_var = np.mean(Recall_List), np.var(Recall_List)
-    AUC_mean, AUC_var = np.mean(AUC_List), np.var(AUC_List)
-    PRC_mean, PRC_var = np.mean(AUPR_List), np.var(AUPR_List)
-    print("The {} model's results:".format(lable))
-    with open("./{}/results.txt".format(DATASET), 'w') as f:
-        f.write('Accuracy(std):{:.4f}({:.4f})'.format(Accuracy_mean, Accuracy_var) + '\n')
-        f.write('Precision(std):{:.4f}({:.4f})'.format(Precision_mean, Precision_var) + '\n')
-        f.write('Recall(std):{:.4f}({:.4f})'.format(Recall_mean, Recall_var) + '\n')
-        f.write('AUC(std):{:.4f}({:.4f})'.format(AUC_mean, AUC_var) + '\n')
-        f.write('PRC(std):{:.4f}({:.4f})'.format(PRC_mean, PRC_var) + '\n')
+from dataset import CustomDataSet, collate_fn
+from hyperparameter import hyperparameter
+from model import AttentionDTI
+from pytorchtools import EarlyStopping
 
-    print('Accuracy(std):{:.4f}({:.4f})'.format(Accuracy_mean, Accuracy_var))
-    print('Precision(std):{:.4f}({:.4f})'.format(Precision_mean, Precision_var))
-    print('Recall(std):{:.4f}({:.4f})'.format(Recall_mean, Recall_var))
-    print('AUC(std):{:.4f}({:.4f})'.format(AUC_mean, AUC_var))
-    print('PRC(std):{:.4f}({:.4f})'.format(PRC_mean, PRC_var))
-
-def load_tensor(file_name, dtype):
-    # return [dtype(d).to(hp.device) for d in np.load(file_name + '.npy', allow_pickle=True)]
-    return [dtype(d) for d in np.load(file_name + '.npy', allow_pickle=True)]
-
-def test_precess(model,pbar,LOSS):
-    model.eval()
-    test_losses = []
-    Y, P, S = [], [], []
-    with torch.no_grad():
-        for i, data in pbar:
-            '''data preparation '''
-            compounds, proteins, labels = data
-            compounds = compounds.cuda()
-            proteins = proteins.cuda()
-            labels = labels.cuda()
-
-            predicted_scores = model(compounds, proteins)
-            loss = LOSS(predicted_scores, labels)
-            correct_labels = labels.to('cpu').data.numpy()
-            predicted_scores = F.softmax(predicted_scores, 1).to('cpu').data.numpy()
-            predicted_labels = np.argmax(predicted_scores, axis=1)
-            predicted_scores = predicted_scores[:, 1]
-
-            Y.extend(correct_labels)
-            P.extend(predicted_labels)
-            S.extend(predicted_scores)
-            test_losses.append(loss.item())
-    Precision = precision_score(Y, P)
-    Reacll = recall_score(Y, P)
-    AUC = roc_auc_score(Y, S)
-    tpr, fpr, _ = precision_recall_curve(Y, S)
-    PRC = auc(fpr, tpr)
-    Accuracy = accuracy_score(Y, P)
-    test_loss = np.average(test_losses)  
-    return Y, P, test_loss, Accuracy, Precision, Reacll, AUC, PRC
-
-def test_model(dataset_load,save_path,DATASET, LOSS, dataset = "Train",lable = "best",save = True):
-    test_pbar = tqdm(
-        enumerate(
-            BackgroundGenerator(dataset_load)),
-        total=len(dataset_load))
-    T, P, loss_test, Accuracy_test, Precision_test, Recall_test, AUC_test, PRC_test = \
-        test_precess(model,test_pbar, LOSS)
-    if save:
-        with open(save_path + "/{}_{}_{}_prediction.txt".format(DATASET,dataset,lable), 'a') as f:
-            for i in range(len(T)):
-                f.write(str(T[i]) + " " + str(P[i]) + '\n')
-    results = '{}_set--Loss:{:.5f};Accuracy:{:.5f};Precision:{:.5f};Recall:{:.5f};AUC:{:.5f};PRC:{:.5f}.' \
-        .format(lable, loss_test, Accuracy_test, Precision_test, Recall_test, AUC_test, PRC_test)
-    print(results)
-    return results,Accuracy_test, Precision_test, Recall_test, AUC_test, PRC_test
+ROOT = Path(__file__).resolve().parent
+METRICS = ("Accuracy", "Precision", "Recall", "AUC", "PRC")
 
 
-def get_kfold_data(i, datasets, k=5):
-    
-    fold_size = len(datasets) // k  
+def write_csv(path, rows):
+    with Path(path).open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
 
-    val_start = i * fold_size
-    if i != k - 1 and i != 0:
-        val_end = (i + 1) * fold_size
-        validset = datasets[val_start:val_end]
-        trainset = datasets[0:val_start] + datasets[val_end:]
-    elif i == 0:
-        val_end = fold_size
-        validset = datasets[val_start:val_end]
-        trainset = datasets[val_end:]
-    else:
-        validset = datasets[val_start:] 
-        trainset = datasets[0:val_start]
 
-    return trainset, validset
+def summarize(records):
+    if not records:
+        raise ValueError("No records")
+    summary = []
+    for metric in METRICS:
+        values = np.asarray([r[metric] for r in records], dtype=np.float64)
+        if not np.isfinite(values).all():
+            raise ValueError(f"Non-finite {metric}")
+        summary.append(dict(metric=metric, n=len(values), mean=float(values.mean()),
+                            std=float(values.std(ddof=0))))
+    return summary
 
-def shuffle_dataset(dataset, seed):
-    np.random.seed(seed)
-    np.random.shuffle(dataset)
-    return dataset
-import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "6"
-if __name__ == "__main__":
-    """select seed"""
-    SEED = 1234
-    random.seed(SEED)
-    torch.manual_seed(SEED)
-    torch.cuda.manual_seed_all(SEED)
-    # torch.backends.cudnn.deterministic = True
 
-    """init hyperparameters"""
-    hp = hyperparameter()
+def make_optimizer(model, hp):
+    weights, biases = [], []
+    for name, param in model.named_parameters():
+        (biases if 'bias' in name else weights).append(param)
+    return torch.optim.AdamW(
+        [{"params": weights, "weight_decay": hp.weight_decay},
+         {"params": biases, "weight_decay": 0.0}], lr=hp.Learning_rate)
 
-    """Load preprocessed data."""
-    DATASET = "KIBA"
-    # DATASET = "DrugBank"
-    # DATASET = "Davis"
-    print("Train in " + DATASET)
-    if DATASET == "DrugBank":
-        weight_CE = None
-        dir_input = ('./data/{}.txt'.format(DATASET))
-        print("load data")
-        with open(dir_input, "r") as f:
-            train_data_list = f.read().strip().split('\n')
-        print("load finished")
-    elif DATASET == "Davis":
-        weight_CE = torch.FloatTensor([0.3, 0.7]).cuda()
-        dir_input = ('./data/{}.txt'.format(DATASET))
-        print("load data")
-        with open(dir_input, "r") as f:
-            train_data_list = f.read().strip().split('\n')
-        print("load finished")
-    elif DATASET == "KIBA":
-        weight_CE = torch.FloatTensor([0.2, 0.8]).cuda()
-        dir_input = ('./data/{}.txt'.format(DATASET))
-        print("load data")
-        with open(dir_input, "r") as f:
-            train_data_list = f.read().strip().split('\n')
-        print("load finished")
 
-    # random shuffle
-    print("data shuffle")
-    dataset = shuffle_dataset(train_data_list, SEED)
-    K_Fold = 5
-
-    Accuracy_List_stable, AUC_List_stable, AUPR_List_stable, Recall_List_stable, Precision_List_stable = [], [], [], [], []
-
-    for i_fold in range(K_Fold):
-        print('*' * 25, 'No.', i_fold + 1, '-fold', '*' * 25)
-      
-        train_dataset, test_dataset = get_kfold_data(i_fold, dataset)
-        TVdataset = CustomDataSet(train_dataset)
-        test_dataset = CustomDataSet(test_dataset)
-        TVdataset_len = len(TVdataset)
-        valid_size = int(0.2 * TVdataset_len)
-        train_size = TVdataset_len - valid_size
-        train_dataset, valid_dataset = torch.utils.data.random_split(TVdataset, [train_size, valid_size])
-        train_dataset_load = DataLoader(train_dataset, batch_size=hp.Batch_size, shuffle=True, num_workers=0,
-                                        collate_fn=collate_fn)
-        valid_dataset_load = DataLoader(valid_dataset, batch_size=hp.Batch_size, shuffle=False, num_workers=0,
-                                        collate_fn=collate_fn)
-        test_dataset_load = DataLoader(test_dataset, batch_size=hp.Batch_size, shuffle=False, num_workers=0,
-                                       collate_fn=collate_fn)
-
-        """ create model"""
-        model = AttentionDTI(hp).cuda()
-        """weight initialize"""
-        weight_p, bias_p = [], []
-        for p in model.parameters():
-            if p.dim() > 1:
-                nn.init.xavier_uniform_(p)
-        for name, p in model.named_parameters():
-            if 'bias' in name:
-                bias_p += [p]
-            else:
-                weight_p += [p]
-        """load trained model"""
-        # model.load_state_dict(torch.load("output/model/lr=0.001,dropout=0.1,lr_decay=0.5"))
-
-        # self.optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-        optimizer = optim.AdamW(
-            [{'params': weight_p, 'weight_decay': hp.weight_decay}, {'params': bias_p, 'weight_decay': 0}], lr=hp.Learning_rate)
-        
-        scheduler = optim.lr_scheduler.CyclicLR(optimizer, base_lr=hp.Learning_rate, max_lr=hp.Learning_rate*10, cycle_momentum=False,
-                                                step_size_up=train_size // hp.Batch_size)
-        Loss = nn.CrossEntropyLoss(weight=weight_CE)
-        # print(model)
-        
-        save_path = "./" + DATASET + "/{}".format(i_fold)
-        note = ''
-        writer = SummaryWriter(log_dir=save_path, comment=note)
-
-        """Output files."""
-        if not os.path.exists(save_path):
-            os.makedirs(save_path)
-        file_results = save_path+'The_results_of_whole_dataset.txt'
-
-        with open(file_results, 'w') as f:
-            hp_attr = '\n'.join(['%s:%s' % item for item in hp.__dict__.items()])
-            f.write(hp_attr + '\n')
-
-        
-        early_stopping = EarlyStopping(savepath = save_path,patience=hp.Patience, verbose=True, delta=0)
-        # print("Before train,test the model:")
-        # _,_,_,_,_,_ = test_model(test_dataset_load, save_path, DATASET, Loss, dataset="Test",lable="untrain",save=False)
-        """Start training."""
-        print('Training...')
-        start = timeit.default_timer()
-
-        for epoch in range(1, hp.Epoch + 1):
-            trian_pbar = tqdm(
-                enumerate(
-                    BackgroundGenerator(train_dataset_load)),
-                total=len(train_dataset_load))
-            """train"""
-            train_losses_in_epoch = []
-            model.train()
-            for trian_i, train_data in trian_pbar:
-                '''data preparation '''
-                trian_compounds, trian_proteins, trian_labels = train_data
-                trian_compounds = trian_compounds.cuda()
-                trian_proteins = trian_proteins.cuda()
-                trian_labels = trian_labels.cuda()
-               
+def run_epoch(model, loader, loss_fn, device, optimizer=None):
+    training = optimizer is not None
+    model.train(training)
+    total, denominator = 0.0, 0.0
+    with torch.set_grad_enabled(training):
+        for drug, protein, y in loader:
+            y = y.to(device)
+            if training:
                 optimizer.zero_grad()
-               
-                predicted_interaction = model(trian_compounds, trian_proteins)
-                train_loss = Loss(predicted_interaction, trian_labels)
-                train_losses_in_epoch.append(train_loss.item())
-                train_loss.backward()
-                # torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10)
+            loss = loss_fn(model(drug.to(device), protein.to(device)), y)
+            if training:
+                loss.backward()
                 optimizer.step()
-                scheduler.step()
-            train_loss_a_epoch = np.average(train_losses_in_epoch)  # 一次epoch的平均训练loss
-            writer.add_scalar('Train Loss', train_loss_a_epoch, epoch)
-            # avg_train_losses.append(train_loss_a_epoch)
-
-            """valid"""
-            valid_pbar = tqdm(
-                enumerate(
-                    BackgroundGenerator(valid_dataset_load)),
-                total=len(valid_dataset_load))
-            # loss_dev, AUC_dev, PRC_dev = valider.valid(valid_pbar,weight_CE)
-            valid_losses_in_epoch = []
-            model.eval()
-            Y, P, S = [], [], []
-            with torch.no_grad():
-                for valid_i, valid_data in valid_pbar:
-                    '''data preparation '''
-                    valid_compounds, valid_proteins, valid_labels = valid_data
-
-                    valid_compounds = valid_compounds.cuda()
-                    valid_proteins = valid_proteins.cuda()
-                    valid_labels = valid_labels.cuda()
-
-                    valid_scores = model(valid_compounds, valid_proteins)
-                    valid_loss = Loss(valid_scores, valid_labels)
-                    valid_labels = valid_labels.to('cpu').data.numpy()
-                    valid_scores = F.softmax(valid_scores, 1).to('cpu').data.numpy()
-                    valid_predictions = np.argmax(valid_scores, axis=1)
-                    valid_scores = valid_scores[:, 1]
-
-                    valid_losses_in_epoch.append(valid_loss.item())
-                    Y.extend(valid_labels)
-                    P.extend(valid_predictions)
-                    S.extend(valid_scores)
-            Precision_dev = precision_score(Y, P)
-            Reacll_dev = recall_score(Y, P)
-            Accuracy_dev = accuracy_score(Y, P)
-            AUC_dev = roc_auc_score(Y, S)
-            tpr, fpr, _ = precision_recall_curve(Y, S)
-            PRC_dev = auc(fpr, tpr)
-            valid_loss_a_epoch = np.average(valid_losses_in_epoch)  
-            # avg_valid_loss.append(valid_loss)
-
-            epoch_len = len(str(hp.Epoch))
-
-            print_msg = (f'[{epoch:>{epoch_len}}/{hp.Epoch:>{epoch_len}}] ' +
-                         f'train_loss: {train_loss_a_epoch:.5f} ' +
-                         f'valid_loss: {valid_loss_a_epoch:.5f} ' +
-                         f'valid_AUC: {AUC_dev:.5f} ' +
-                         f'valid_PRC: {PRC_dev:.5f} ' +
-                         f'valid_Accuracy: {Accuracy_dev:.5f} ' +
-                         f'valid_Precision: {Precision_dev:.5f} ' +
-                         f'valid_Reacll: {Reacll_dev:.5f} ')
-
-            writer.add_scalar('Valid Loss', valid_loss_a_epoch, epoch)
-            writer.add_scalar('Valid AUC', AUC_dev, epoch)
-            writer.add_scalar('Valid AUPR', PRC_dev, epoch)
-            writer.add_scalar('Valid Accuracy', Accuracy_dev, epoch)
-            writer.add_scalar('Valid Precision', Precision_dev, epoch)
-            writer.add_scalar('Valid Reacll', Reacll_dev, epoch)
-            writer.add_scalar('Learn Rate', optimizer.param_groups[0]['lr'], epoch)
-
-            print(print_msg)
-
-            # early_stopping needs the validation loss to check if it has decresed,
-            # and if it has, it will make a checkpoint of the current model
-            early_stopping(valid_loss_a_epoch, model, epoch)
-
-        trainset_test_stable_results,_,_,_,_,_ = test_model(train_dataset_load, save_path, DATASET, Loss, dataset="Train", lable="stable")
-        validset_test_stable_results,_,_,_,_,_ = test_model(valid_dataset_load, save_path, DATASET, Loss, dataset="Valid", lable="stable")
-        testset_test_stable_results,Accuracy_test, Precision_test, Recall_test, AUC_test, PRC_test = \
-            test_model(test_dataset_load, save_path, DATASET, Loss, dataset="Test", lable="stable")
-        AUC_List_stable.append(AUC_test)
-        Accuracy_List_stable.append(Accuracy_test)
-        AUPR_List_stable.append(PRC_test)
-        Recall_List_stable.append(Recall_test)
-        Precision_List_stable.append(Precision_test)
-        with open(save_path + "The_results_of_whole_dataset.txt", 'a') as f:
-            f.write("Test the stable model" + '\n')
-            f.write(trainset_test_stable_results + '\n')
-            f.write(validset_test_stable_results + '\n')
-            f.write(testset_test_stable_results + '\n')
-
-    show_result(DATASET, "stable",
-                Accuracy_List_stable, Precision_List_stable, Recall_List_stable,
-                AUC_List_stable, AUPR_List_stable)
+            # CrossEntropyLoss(mean) divides by the sum of target class weights.
+            weight = y.numel() if loss_fn.weight is None else loss_fn.weight[y].sum().item()
+            total += loss.item() * weight
+            denominator += weight
+    return total / denominator
 
 
+def fit(model, train, valid, loss_fn, hp, folder, device):
+    optimizer = make_optimizer(model, hp)
+    early_stopping = EarlyStopping(folder, patience=hp.Patience)
+    with (folder / "epochs.csv").open("w", newline="") as stream:
+        log = csv.writer(stream)
+        log.writerow(["epoch", "train_loss", "valid_loss", "lr", "no_improvement"])
+        for epoch in range(1, hp.Epoch + 1):
+            train_loss = run_epoch(model, train, loss_fn, device, optimizer)
+            valid_loss = run_epoch(model, valid, loss_fn, device)
+            early_stopping(valid_loss, model, epoch)
+            log.writerow([epoch, train_loss, valid_loss, optimizer.param_groups[0]["lr"],
+                          early_stopping.counter])
+            stream.flush()
+            print(f"Epoch {epoch}: train={train_loss:.6f} valid={valid_loss:.6f}")
+            if early_stopping.early_stop:
+                break
+    torch.save(model.state_dict(), folder / "last_checkpoint.pth")
+    early_stopping.restore(model)
+    return dict(best_epoch=early_stopping.best_epoch, last_epoch=epoch,
+                best_valid_loss=early_stopping.val_loss_min)
 
+
+@torch.no_grad()
+def predict(model, loader, device):
+    model.eval()
+    labels, probabilities = [], []
+    for drug, protein, y in loader:
+        logits = model(drug.to(device), protein.to(device))
+        probabilities.append(logits.softmax(dim=1).cpu())
+        labels.append(y)
+    probs = torch.cat(probabilities).numpy()
+    return torch.cat(labels).numpy(), probs.argmax(axis=1), probs[:, 1]
+
+
+def calculate_metrics(y, pred, score):
+    if len(np.unique(y)) != 2:
+        raise ValueError("AUC requires both classes")
+    precision, recall, _ = precision_recall_curve(y, score)
+    return dict(Accuracy=accuracy_score(y, pred),
+                Precision=precision_score(y, pred, zero_division=0),
+                Recall=recall_score(y, pred, zero_division=0),
+                AUC=roc_auc_score(y, score), PRC=auc(recall, precision))
+
+
+def evaluate_best(model, test, device, folder, test_ids, compare_last=False):
+    y, pred, score = predict(model, test, device)
+    metrics = calculate_metrics(y, pred, score)
+    columns = dict(source_line=np.asarray(test_ids)+1, label=y, best_prediction=pred,
+                   best_score=score)
+    if compare_last:
+        # Diagnostics only. The selected checkpoint and primary metrics are fixed.
+        state = torch.load(folder / "last_checkpoint.pth", map_location="cpu", weights_only=True)
+        model.load_state_dict(state, strict=True)
+        last_y, last_pred, last_score = predict(model, test, device)
+        if not np.array_equal(last_y, y):
+            raise ValueError("Test order changed")
+        columns.update(last_prediction=last_pred, last_score=last_score)
+        write_csv(folder / "comparison.csv",
+                  [dict(checkpoint="best", **metrics),
+                   dict(checkpoint="last", **calculate_metrics(last_y, last_pred, last_score))])
+        model.load_state_dict(torch.load(folder / "valid_best_checkpoint.pth",
+                                         map_location="cpu", weights_only=True), strict=True)
+    if len(y) != len(test_ids):
+        raise ValueError("Missing predictions")
+    with (folder / "test_predictions.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(columns.keys())
+        writer.writerows(zip(*columns.values()))
+    return metrics
+
+
+def split_folds(n, seed, validation_fraction):
+    order = np.arange(n)
+    np.random.RandomState(seed).shuffle(order)
+    size = n // 5
+    for fold in range(5):
+        start = fold * size
+        end = start + size if fold < 4 else n
+        pool = np.concatenate((order[:start], order[end:]))
+        n_valid = int(len(pool) * validation_fraction)
+        generator = torch.Generator().manual_seed(seed + fold)
+        perm = torch.randperm(len(pool), generator=generator).numpy()
+        yield pool[perm[:-n_valid]], pool[perm[-n_valid:]], order[start:end]
+
+
+def main(args):
+    hp = hyperparameter()
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    weights = {"Davis": [0.3, 0.7], "KIBA": [0.2, 0.8], "DrugBank": None}[args.dataset]
+    loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(weights, device=device) if weights else None)
+    rows = (ROOT/"data"/(args.dataset+".txt")).read_text(encoding="utf-8-sig").strip().splitlines()
+    data = CustomDataSet(rows)
+    out = args.output / args.dataset / f"seed_{args.seed}"
+    out.mkdir(parents=True, exist_ok=False)
+    config = dict(dataset=args.dataset, seed=args.seed, optimizer="AdamW",
+                  lr=hp.Learning_rate, weight_decay=hp.weight_decay, bias_decay=0,
+                  batch_size=hp.Batch_size, patience=hp.Patience, epochs=hp.Epoch,
+                  validation_fraction=hp.validation_split, class_weights=weights,
+                  compare_last=args.compare_last, device=str(device))
+    (out/"settings.json").write_text(json.dumps(config, indent=2))
+    records = []
+    for fold, (tr, va, te) in enumerate(split_folds(len(data), args.seed, hp.validation_split), 1):
+        seed = args.seed + fold - 1
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        folder = out / f"fold_{fold}"
+        folder.mkdir()
+        np.savez_compressed(folder/"indices.npz", train=tr, valid=va, test=te)
+        def loader(indices, shuffle=False):
+            return DataLoader(Subset(data, indices.tolist()), batch_size=hp.Batch_size,
+                              shuffle=shuffle, collate_fn=collate_fn)
+        model = AttentionDTI(hp).to(device)
+        for param in model.parameters():
+            if param.dim() > 1:
+                nn.init.xavier_uniform_(param)
+        history = fit(model, loader(tr, True), loader(va), loss_fn, hp, folder, device)
+        metrics = evaluate_best(model, loader(te), device, folder, te, args.compare_last)
+        records.append(dict(fold=fold, **history, **metrics))
+        write_csv(out/"fold_metrics.csv", records)
+    summary = summarize(records)
+    write_csv(out/"summary.csv", summary)
+    for row in summary:
+        print("{metric}: {mean:.6f} +/- {std:.6f}".format(**row))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", choices=["KIBA", "Davis", "DrugBank"], default="KIBA")
+    parser.add_argument("--output", type=Path, default=ROOT/"Results")
+    parser.add_argument("--device")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--compare-last", action="store_true")
+    main(parser.parse_args())
