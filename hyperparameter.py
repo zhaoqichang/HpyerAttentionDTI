@@ -8,12 +8,12 @@ from datetime import datetime
 class hyperparameter():
     def __init__(self):
         self.current_time = datetime.now().strftime('%b%d_%H-%M-%S')
-        self.Learning_rate = 5e-5
+        self.Learning_rate = 1e-4
         self.Epoch = 200
         self.Batch_size = 32
         self.Resume = False
-        self.Patience = 50
-        self.FC_Dropout = 0.5
+        self.Patience = 20
+        self.FC_Dropout = 0.1
         self.test_split = 0.2
         self.validation_split = 0.2
         self.decay_interval = 10
