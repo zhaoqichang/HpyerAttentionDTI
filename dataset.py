@@ -1,7 +1,9 @@
 import torch
-from torch.utils.data import Dataset, DataLoader
-import random
+from torch.utils.data import Dataset
 import numpy as np
+
+from hyperparameter import DRUG_MAX_LENGTH, PROTEIN_MAX_LENGTH
+
 CHARISOSMISET = {"#": 29, "%": 30, ")": 31, "(": 1, "+": 32, "-": 33, "/": 34, ".": 2,
                  "1": 35, "0": 3, "3": 36, "2": 4, "5": 37, "4": 5, "7": 38, "6": 6,
                  "9": 39, "8": 7, "=": 40, "A": 41, "@": 8, "C": 42, "B": 9, "E": 43,
@@ -20,15 +22,15 @@ CHARPROTSET = {"A": 1, "C": 2, "B": 3, "E": 4, "D": 5, "G": 6,
 
 CHARPROTLEN = 25
 
-def label_smiles(line, smi_ch_ind, MAX_SMI_LEN=100):
-    X = np.zeros(MAX_SMI_LEN,dtype=np.int64())
+def label_smiles(line, smi_ch_ind, MAX_SMI_LEN=DRUG_MAX_LENGTH):
+    X = np.zeros(MAX_SMI_LEN, dtype=np.int64)
     for i, ch in enumerate(line[:MAX_SMI_LEN]):
         X[i] = smi_ch_ind[ch]
     return X
 
 
-def label_sequence(line, smi_ch_ind, MAX_SEQ_LEN=1000):
-    X = np.zeros(MAX_SEQ_LEN,np.int64())
+def label_sequence(line, smi_ch_ind, MAX_SEQ_LEN=PROTEIN_MAX_LENGTH):
+    X = np.zeros(MAX_SEQ_LEN, dtype=np.int64)
     for i, ch in enumerate(line[:MAX_SEQ_LEN]):
         X[i] = smi_ch_ind[ch]
     return X
@@ -44,24 +46,16 @@ class CustomDataSet(Dataset):
         return len(self.pairs)
 
 def collate_fn(batch_data):
-    N = len(batch_data)
-    drug_ids, protein_ids = [],[]
-    compound_max = 100
-    protein_max = 1000
-    compound_new = torch.zeros((N, compound_max),dtype=torch.long)
-    protein_new = torch.zeros((N, protein_max),dtype=torch.long)
-    labels_new = torch.zeros(N, dtype=torch.long)
-    for i,pair in enumerate(batch_data):
-        # _, _, compoundstr, proteinstr, label = pair.strip().split()
-        pair = pair.strip().split()
-        drug_id,protein_id, compoundstr, proteinstr, label = pair[-5], pair[-4],pair[-3], pair[-2], pair[-1]
-        drug_ids.append(drug_id)
-        protein_ids.append(protein_id)
-        compoundint = torch.from_numpy(label_smiles(compoundstr, CHARISOSMISET,compound_max))
-        compound_new[i] = compoundint
-        proteinint = torch.from_numpy(label_sequence(proteinstr, CHARPROTSET,protein_max))
-        protein_new[i] = proteinint
+    n = len(batch_data)
+    compound_new = torch.zeros((n, DRUG_MAX_LENGTH), dtype=torch.long)
+    protein_new = torch.zeros((n, PROTEIN_MAX_LENGTH), dtype=torch.long)
+    labels_new = torch.zeros(n, dtype=torch.long)
+    for i, pair in enumerate(batch_data):
+        _, _, compoundstr, proteinstr, label = pair.split()[-5:]
         label = float(label)
-        labels_new[i] = np.int(label)
-    # return (drug_ids,protein_ids, compound_new, protein_new, labels_new)
-    return (compound_new, protein_new, labels_new)
+        if label not in (0.0, 1.0):
+            raise ValueError(f"Invalid binary label: {label}")
+        labels_new[i] = int(label)
+        compound_new[i] = torch.from_numpy(label_smiles(compoundstr, CHARISOSMISET))
+        protein_new[i] = torch.from_numpy(label_sequence(proteinstr, CHARPROTSET))
+    return compound_new, protein_new, labels_new

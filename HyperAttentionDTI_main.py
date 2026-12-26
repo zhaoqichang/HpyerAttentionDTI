@@ -41,6 +41,16 @@ def summarize(records):
     return summary
 
 
+@torch.no_grad()
+def initialize_weights(model):
+    for param in model.parameters():
+        if param.dim() > 1:
+            nn.init.xavier_uniform_(param)
+    # Xavier initialization also writes to the reserved padding rows.
+    for embedding in (model.drug_embed, model.protein_embed):
+        embedding.weight[embedding.padding_idx].zero_()
+
+
 def make_optimizer(model, hp):
     weights, biases = [], []
     for name, param in model.named_parameters():
@@ -53,7 +63,7 @@ def make_optimizer(model, hp):
 def run_epoch(model, loader, loss_fn, device, optimizer=None):
     training = optimizer is not None
     model.train(training)
-    total, denominator = 0.0, 0.0
+    total, count = 0.0, 0
     with torch.set_grad_enabled(training):
         for drug, protein, y in loader:
             y = y.to(device)
@@ -63,11 +73,9 @@ def run_epoch(model, loader, loss_fn, device, optimizer=None):
             if training:
                 loss.backward()
                 optimizer.step()
-            # CrossEntropyLoss(mean) divides by the sum of target class weights.
-            weight = y.numel() if loss_fn.weight is None else loss_fn.weight[y].sum().item()
-            total += loss.item() * weight
-            denominator += weight
-    return total / denominator
+            total += loss.item() * y.size(0)
+            count += y.size(0)
+    return total / count
 
 
 def fit(model, train, valid, loss_fn, hp, folder, device):
@@ -155,21 +163,35 @@ def split_folds(n, seed, validation_fraction):
         yield pool[perm[:-n_valid]], pool[perm[-n_valid:]], order[start:end]
 
 
+def save_settings(path, args, hp, model, loss_fn, device):
+    config = dict(
+        dataset=args.dataset, seed=args.seed, optimizer="AdamW",
+        lr=hp.Learning_rate, weight_decay=hp.weight_decay, bias_decay=0,
+        batch_size=hp.Batch_size, patience=hp.Patience, epochs=hp.Epoch,
+        validation_fraction=hp.validation_split, compare_last=args.compare_last,
+        device=str(device), model="HyperAttentionDTI",
+        embedding_dim=model.dim, conv_channels=hp.conv_channels,
+        drug_kernel=model.drug_kernel, protein_kernel=model.protein_kernel,
+        drug_max_length=model.drug_MAX_LENGH, protein_max_length=model.protein_MAX_LENGH,
+        attention_activation=type(model.relu).__name__, attention_fusion="addition",
+        attention_dim=model.attention_layer.out_features, attention_mask=False,
+        fc_layers=[layer.out_features for layer in (model.fc1, model.fc2, model.fc3, model.out)],
+        leaky_relu_slope=model.leaky_relu.negative_slope, dropout=model.dropout1.p,
+        padding_embedding_zero=True, loss_function=type(loss_fn).__name__,
+        class_weights=None,
+    )
+    path.write_text(json.dumps(config, indent=2))
+
+
 def main(args):
     hp = hyperparameter()
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    weights = {"Davis": [0.3, 0.7], "KIBA": [0.2, 0.8], "DrugBank": None}[args.dataset]
-    loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(weights, device=device) if weights else None)
+    # Eq. (8): unweighted binary cross-entropy with two output logits.
+    loss_fn = nn.CrossEntropyLoss()
     rows = (ROOT/"data"/(args.dataset+".txt")).read_text(encoding="utf-8-sig").strip().splitlines()
     data = CustomDataSet(rows)
     out = args.output / args.dataset / f"seed_{args.seed}"
     out.mkdir(parents=True, exist_ok=False)
-    config = dict(dataset=args.dataset, seed=args.seed, optimizer="AdamW",
-                  lr=hp.Learning_rate, weight_decay=hp.weight_decay, bias_decay=0,
-                  batch_size=hp.Batch_size, patience=hp.Patience, epochs=hp.Epoch,
-                  validation_fraction=hp.validation_split, class_weights=weights,
-                  compare_last=args.compare_last, device=str(device))
-    (out/"settings.json").write_text(json.dumps(config, indent=2))
     records = []
     for fold, (tr, va, te) in enumerate(split_folds(len(data), args.seed, hp.validation_split), 1):
         seed = args.seed + fold - 1
@@ -183,9 +205,9 @@ def main(args):
             return DataLoader(Subset(data, indices.tolist()), batch_size=hp.Batch_size,
                               shuffle=shuffle, collate_fn=collate_fn)
         model = AttentionDTI(hp).to(device)
-        for param in model.parameters():
-            if param.dim() > 1:
-                nn.init.xavier_uniform_(param)
+        initialize_weights(model)
+        if fold == 1:
+            save_settings(out / "settings.json", args, hp, model, loss_fn, device)
         history = fit(model, loader(tr, True), loader(va), loss_fn, hp, folder, device)
         metrics = evaluate_best(model, loader(te), device, folder, te, args.compare_last)
         records.append(dict(fold=fold, **history, **metrics))

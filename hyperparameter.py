@@ -3,8 +3,13 @@
 @Time:Created on 2020/7/05
 @author: Qichang Zhao
 """
-import torch
 from datetime import datetime
+
+
+DRUG_MAX_LENGTH = 100
+PROTEIN_MAX_LENGTH = 1000
+
+
 class hyperparameter():
     def __init__(self):
         self.current_time = datetime.now().strftime('%b%d_%H-%M-%S')
@@ -19,9 +24,7 @@ class hyperparameter():
         self.decay_interval = 10
         self.lr_decay = 0.5
         self.weight_decay = 1e-4
-        self.embed_dim = 64
-
-        self.protein_kernel = [4, 8, 12]
+        self.protein_kernel = [4, 6, 12]
         self.drug_kernel = [4, 6, 8]
-        self.conv = 40
+        self.conv_channels = [32, 64, 96]
         self.char_dim = 64
